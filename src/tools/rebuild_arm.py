@@ -12,14 +12,14 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
-from build_ui import inspect_elf, require_active_intelligence
 import release_version
+from build_ui import inspect_elf, require_active_intelligence
 
 ROOT = Path(__file__).resolve().parents[1]
 PROGRAMS = ('clio040', 'cliospl', 'clioa2dp')
@@ -94,12 +94,14 @@ def verify_build(version):
 
 def install(results):
     """Stage and verify every executable, then promote with rollback on failure."""
-    folder = ROOT / 'clio843'
-    folder.mkdir(parents=True, exist_ok=True)
     staged, backups, replaced = [], [], []
     try:
         for source, destination, report in results:
-            fd, filename = tempfile.mkstemp(prefix=f'.{destination.name}-', suffix='.new', dir=folder)
+            # Create temp files in the destination's directory to avoid cross-device link errors
+            dest_dir = destination.parent
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            
+            fd, filename = tempfile.mkstemp(prefix=f'.{destination.name}-', suffix='.new', dir=dest_dir)
             os.close(fd)
             temp = Path(filename)
             staged.append((temp, destination, report))
@@ -107,15 +109,18 @@ def install(results):
             temp.chmod(0o755)
             if sha256(temp) != report['sha256']:
                 raise RuntimeError(f'{destination.name}: staged copy failed verification')
+                
         for _, destination, _ in staged:
             backup = None
             if destination.exists():
-                fd, filename = tempfile.mkstemp(prefix=f'.{destination.name}-', suffix='.old', dir=folder)
+                dest_dir = destination.parent
+                fd, filename = tempfile.mkstemp(prefix=f'.{destination.name}-', suffix='.old', dir=dest_dir)
                 os.close(fd)
                 backup = Path(filename)
                 backups.append(backup)
                 shutil.copy2(destination, backup)
             replaced.append((destination, backup))
+            
         for temp, destination, _ in staged:
             os.replace(temp, destination)
     except BaseException:

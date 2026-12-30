@@ -4,15 +4,16 @@
 No map extracts, firmware, website, network, device or third-party Python modules
 are needed. Host success does not establish physical-unit behaviour.
 """
-from pathlib import Path
 import argparse
 import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
+
 import release_version
-from preview_parallel import job_option, nonnegative
 from ci_parallel import Task, run_tasks
+from preview_parallel import job_option, nonnegative
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -32,8 +33,8 @@ def main():
                         help='limit each compiler/test command (0 = no timeout)')
     options = parser.parse_args()
     release_version.check()
-    if sys.version_info < (3, 11):
-        raise SystemExit('Python 3.11+ is required')
+    if sys.version_info < (3, 12):
+        raise SystemExit('Python 3.12+ is required')
     for tool in ('git', 'cc'):
         if not shutil.which(tool):
             raise SystemExit('Required host tool missing: '+tool)
