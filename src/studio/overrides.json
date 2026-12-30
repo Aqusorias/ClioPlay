@@ -1,0 +1,15 @@
+{
+ "text": {},
+ "icons": {},
+ "title": "AQU CAR",
+ "timing": {},
+ "defaults": {
+  "sweep": 600,
+  "step": 40,
+  "fade": 250,
+  "notice": 1800,
+  "track": 4000,
+  "road": 4000,
+  "title": "ClioPlay"
+ }
+}

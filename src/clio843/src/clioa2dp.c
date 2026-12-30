@@ -834,6 +834,8 @@ static int snd_push(const u8*data,u32 n){
 #define EVT_LINK_KEY_REQ 0x17
 #define EVT_LINK_KEY_NOTIFY 0x18
 #define SOL_L2CAP 6
+#define L2CAP_OPTIONS 1
+#define L2CAP_MODE_ERTM 3
 #define L2CAP_LM 3
 #define L2CAP_LM_AUTH 0x0002
 #define L2CAP_LM_ENCRYPT 0x0004
@@ -849,6 +851,8 @@ static int snd_push(const u8*data,u32 n){
 #define F_SETFL 4
 struct pollfd0{int fd;short events,revents;};
 struct sockaddr_l2_0{u16 family;u16 psm;u8 bdaddr[6];u16 cid;} __attribute__((packed));
+/* Linux BR/EDR L2CAP_OPTIONS layout. Keep natural 16-bit alignment. */
+struct l2cap_options_0{u16 omtu;u16 imtu;u16 flush_to;u8 mode;u8 fcs;u8 max_tx;u16 txwin_size;};
 enum{SC_SOCKET=1,SC_BIND=2,SC_CONNECT=3,SC_LISTEN=4,SC_ACCEPT=5,SC_SETSOCKOPT=14,SC_GETSOCKOPT=15};
 struct sockaddr_hci_0{u16 family;u16 dev;} __attribute__((packed));
 struct sockaddr_un_0{u16 family;char path[108];} __attribute__((packed));
@@ -938,21 +942,515 @@ static const u8 avrcp_sdp_record[]={
 };
 static int local_sdp_register(const u8*record,u32 size,int*slot){
   if(size>122)return 0;
-  unsigned long a[3]={AF_UNIX_,SOCK_STREAM,0};int fd=(int)s_socketcall(SC_SOCKET,a);if(fd<0){hci_log("AVRCP SDP SOCKET FAIL",0,(int)(-fd));return 0;}
+  unsigned long a[3]={AF_UNIX_,SOCK_STREAM,0};int fd=(int)s_socketcall(SC_SOCKET,a);if(fd<0){hci_log("SDP SOCKET FAIL",0,(int)(-fd));return 0;}
   struct sockaddr_un_0 sa;memzero(&sa,sizeof(sa));sa.family=AF_UNIX_;copystr(sa.path,sizeof(sa.path),"/var/run/sdp");u32 plen=slen(sa.path)+1u;unsigned long cv[3]={(unsigned long)fd,(unsigned long)&sa,(unsigned long)(2u+plen)};
-  if(s_socketcall(SC_CONNECT,cv)<0){copystr(sa.path,sizeof(sa.path),"/var/run/bluetooth/sdp");plen=slen(sa.path)+1u;cv[2]=(unsigned long)(2u+plen);if(s_socketcall(SC_CONNECT,cv)<0){hci_log("AVRCP SDP CONNECT FAIL",0,-1);s_close(fd);return 0;}}
+  if(s_socketcall(SC_CONNECT,cv)<0){copystr(sa.path,sizeof(sa.path),"/var/run/bluetooth/sdp");plen=slen(sa.path)+1u;cv[2]=(unsigned long)(2u+plen);if(s_socketcall(SC_CONNECT,cv)<0){hci_log("SDP CONNECT FAIL",0,-1);s_close(fd);return 0;}}
   u8 req[128];u32 rn=0;req[rn++]=SDP_SVC_REGISTER_REQ_;req[rn++]=0;req[rn++]=1;u16 pay=(u16)(1u+size);req[rn++]=(u8)(pay>>8);req[rn++]=(u8)pay;req[rn++]=0;memcopy(req+rn,record,size);rn+=(u32)size;
   if(s_fcntl(fd,F_SETFL,O_NONBLOCK_)<0){s_close(fd);return 0;}
-  if(s_write(fd,req,rn)!=(long)rn){hci_log("AVRCP SDP WRITE FAIL",0,-1);s_close(fd);return 0;}
+  if(s_write(fd,req,rn)!=(long)rn){hci_log("SDP WRITE FAIL",0,-1);s_close(fd);return 0;}
   struct pollfd0 ack={fd,POLLIN,0};
   if(s_poll(&ack,1,100)<=0||!(ack.revents&POLLIN)){s_close(fd);return 0;}
-  u8 rsp[32];long n=s_read(fd,rsp,sizeof(rsp));if(n<9||rsp[0]!=SDP_SVC_REGISTER_RSP_){hci_log("AVRCP SDP REGISTER FAIL",0,(int)(n<0?-n:0));s_close(fd);return 0;}*slot=fd;return 1;
+  u8 rsp[32];long n=s_read(fd,rsp,sizeof(rsp));if(n<9||rsp[0]!=SDP_SVC_REGISTER_RSP_){hci_log("SDP REGISTER FAIL",0,(int)(n<0?-n:0));s_close(fd);return 0;}*slot=fd;return 1;
 }
 
 static int avrcp_sdp_register(void){return local_sdp_register(avrcp_sdp_record,sizeof(avrcp_sdp_record),&avr_sdpfd);}
 
 /* ---------------- AVDTP / SBC Sink -------------------------------------- */
 static int listenfd=-1,ctrllistenfd=-1,sigfd=-1,mediafd=-1;
+// Aqusorias
+#define CUSTOM_BT_LOG_PATH "./clio843/cbt.log"
+#define CUSTOM_BT_LOG_FALLBACK_PATH "/tmp/cbt.log"
+
+/*
+ * Dedicated custom-channel logger.
+ *
+ * Open the primary log with O_CREAT|O_APPEND as soon as serve() starts and
+ * keep the descriptor open. This creates a zero-length file even before any
+ * phone connects. Unlike file_append(), every open/write result is checked
+ * and short writes are completed. If the SD/root path is temporarily
+ * unavailable, mirror diagnostics to /tmp and retry the primary path on the
+ * next log event. The primary path is relative to the daemon's working
+ * directory (the SD-card root in the normal ClioPlay launch setup).
+ */
+static int custom_bt_log_fd = -1;
+static int custom_bt_log_fallback_fd = -1;
+static int custom_bt_log_last_open_error = 0;
+static int custom_bt_log_last_write_error = 0;
+static int custom_bt_log_primary_recovered = 0;
+
+static long custom_bt_log_write_all(int fd, const char *s, u32 n) {
+    u32 done = 0;
+    while (done < n) {
+        long w = s_write(fd, s + done, n - done);
+        if (w == -4) continue; /* EINTR */
+        if (w <= 0) return w;
+        done += (u32)w;
+    }
+    return (long)done;
+}
+
+static int custom_bt_log_open_fallback(void) {
+    if (custom_bt_log_fallback_fd >= 0) return 1;
+    long fd = s_open(CUSTOM_BT_LOG_FALLBACK_PATH,
+                     O_WRONLY_ | O_CREAT_ | O_APPEND_, 0666);
+    if (fd < 0) return 0;
+    custom_bt_log_fallback_fd = (int)fd;
+    return 1;
+}
+
+static void custom_bt_log_fallback_error(const char *what, long result) {
+    char b[192];
+    b[0] = 0;
+    append_str(b, sizeof(b), "CUSTOM BT LOG ");
+    append_str(b, sizeof(b), what);
+    append_str(b, sizeof(b), " PATH=");
+    append_str(b, sizeof(b), CUSTOM_BT_LOG_PATH);
+    append_str(b, sizeof(b), " RESULT=");
+    append_sint(b, sizeof(b), (s32)result);
+    append_char(b, sizeof(b), '\n');
+
+    /* Best-effort fallback; avoid recursion through custom_bt_log(). */
+    if (custom_bt_log_open_fallback())
+        (void)custom_bt_log_write_all(custom_bt_log_fallback_fd, b, slen(b));
+    /* Also bypass the Debug preference so the existing BT log can expose
+     * why the dedicated log could not be opened or written. */
+    file_append(BT_EVENT_LOG_PATH, b);
+}
+
+static int custom_bt_log_open_primary(void) {
+    if (custom_bt_log_fd >= 0) return 1;
+
+    long fd = s_open(CUSTOM_BT_LOG_PATH,
+                     O_WRONLY_ | O_CREAT_ | O_APPEND_, 0666);
+    if (fd < 0) {
+        if (custom_bt_log_last_open_error != (int)fd) {
+            custom_bt_log_last_open_error = (int)fd;
+            custom_bt_log_fallback_error("OPEN FAIL", fd);
+        }
+        return 0;
+    }
+
+    custom_bt_log_fd = (int)fd;
+    custom_bt_log_last_open_error = 0;
+
+    static const char opened[] =
+        "CUSTOM BT LOG OPEN/CREATE SUCCESS PATH=./clio843/cbt.log\n";
+    (void)custom_bt_log_write_all(custom_bt_log_fd,
+                                  opened, sizeof(opened) - 1u);
+
+    if (custom_bt_log_primary_recovered) {
+        static const char recovered[] =
+            "CUSTOM BT PRIMARY LOG OPENED AFTER PREVIOUS OPEN FAILURE\n";
+        (void)custom_bt_log_write_all(custom_bt_log_fd,
+                                      recovered, sizeof(recovered) - 1u);
+        custom_bt_log_primary_recovered = 0;
+    }
+
+    if (custom_bt_log_fallback_fd >= 0) {
+        static const char primary_ok[] =
+            "CUSTOM BT PRIMARY LOG AVAILABLE; RESUMING ROOT LOG\n";
+        (void)custom_bt_log_write_all(custom_bt_log_fallback_fd,
+                                      primary_ok, sizeof(primary_ok) - 1u);
+        s_close(custom_bt_log_fallback_fd);
+        custom_bt_log_fallback_fd = -1;
+    }
+    return 1;
+}
+
+static void custom_bt_log(const char *s) {
+    if (!s || !s[0]) return;
+    u32 n = slen(s);
+
+    if (!custom_bt_log_open_primary()) {
+        custom_bt_log_primary_recovered = 1;
+        if (custom_bt_log_open_fallback())
+            (void)custom_bt_log_write_all(custom_bt_log_fallback_fd, s, n);
+        return;
+    }
+
+    long w = custom_bt_log_write_all(custom_bt_log_fd, s, n);
+    if (w < 0) {
+        if (custom_bt_log_last_write_error != (int)w) {
+            custom_bt_log_last_write_error = (int)w;
+            custom_bt_log_fallback_error("WRITE FAIL", w);
+        }
+        s_close(custom_bt_log_fd);
+        custom_bt_log_fd = -1;
+        custom_bt_log_primary_recovered = 1;
+        if (custom_bt_log_open_fallback())
+            (void)custom_bt_log_write_all(custom_bt_log_fallback_fd, s, n);
+    } else {
+        custom_bt_log_last_write_error = 0;
+    }
+}
+
+static void custom_bt_log_close(void) {
+    if (custom_bt_log_fd >= 0) {
+        s_close(custom_bt_log_fd);
+        custom_bt_log_fd = -1;
+    }
+    if (custom_bt_log_fallback_fd >= 0) {
+        s_close(custom_bt_log_fallback_fd);
+        custom_bt_log_fallback_fd = -1;
+    }
+}
+
+/* Custom data channel: Classic RFCOMM server + SDP record.
+ * The stream carries UTF-8 lines ending in '\n':
+ *   PING <x>  ->  PONG <x>
+ *   other     ->  ACK <byte count>
+ * Service UUID 6f1d2c8a-4b3e-4a57-9c2d-c110da7a0001 (must match the app).
+ * Names are CD_/cd_ prefixed so they cannot collide with the call headers. */
+#define CD_BTPROTO_RFCOMM 3
+#define CD_SOL_RFCOMM 18
+#define CD_RFCOMM_LM 3
+#define CD_CHANNEL_FIRST 22
+#define CD_CHANNEL_LAST 27
+#define CD_LINE_MAX 512u
+#define CD_HEARTBEAT_MS 30000u
+
+struct cd_sockaddr_rc { u16 family; u8 bdaddr[6]; u8 channel; u8 pad; };
+
+static int cd_listenfd=-1,cd_datafd=-1,cd_sdpfd=-1;
+static u8 cd_channel=0;
+static u32 cd_retry_at=0,cd_sdp_retry_at=0,cd_heartbeat_at=0;
+static int cd_last_stage=0,cd_last_error=0,cd_sdp_failed=0;
+static char cd_line[CD_LINE_MAX];
+static u32 cd_line_len=0,cd_line_overflow=0;
+static int cd_hello=0;
+static u32 cd_ram_at=0;
+static u32 cd_rx_bytes=0,cd_tx_bytes=0,cd_rx_lines=0,cd_connected_at=0,cd_sessions=0;
+
+static const char *cd_errname(int r) {
+    switch (r < 0 ? -r : r) {
+        case 0: return "OK_OR_EOF";
+        case 9: return "EBADF";
+        case 11: return "EAGAIN";
+        case 12: return "ENOMEM";
+        case 22: return "EINVAL";
+        case 93: return "EPROTONOSUPPORT";
+        case 97: return "EAFNOSUPPORT";
+        case 98: return "EADDRINUSE";
+        case 103: return "ECONNABORTED";
+        case 104: return "ECONNRESET";
+        case 107: return "ENOTCONN";
+        case 110: return "ETIMEDOUT";
+        case 111: return "ECONNREFUSED";
+        case 112: return "EHOSTDOWN";
+        default: return "ERRNO";
+    }
+}
+
+/* One timestamped line. mirror=1 also copies it to bt.log. */
+static void cd_log(int mirror, const char *event, const char *detail) {
+    char b[760];
+    u32 now = alert_now_ms(), sec = udiv32(now, 1000u), ms = now - sec * 1000u;
+    b[0] = 0;
+    append_char(b, sizeof(b), '[');
+    append_uint(b, sizeof(b), sec);
+    append_char(b, sizeof(b), '.');
+    append_char(b, sizeof(b), (char)('0' + udiv32(ms, 100u)));
+    append_char(b, sizeof(b), (char)('0' + udiv32(ms, 10u) - udiv32(ms, 100u) * 10u));
+    append_char(b, sizeof(b), (char)('0' + ms - udiv32(ms, 10u) * 10u));
+    append_str(b, sizeof(b), "s] ");
+    append_str(b, sizeof(b), event);
+    if (detail && detail[0]) {
+        append_char(b, sizeof(b), ' ');
+        append_str(b, sizeof(b), detail);
+    }
+    append_char(b, sizeof(b), '\n');
+    custom_bt_log(b);
+    if (mirror) file_append(BT_EVENT_LOG_PATH, b);
+}
+
+static void cd_add(char *b, u32 cap, const char *key, s32 value) {
+    if (b[0]) append_char(b, cap, ' ');
+    append_str(b, cap, key);
+    append_char(b, cap, '=');
+    append_sint(b, cap, value);
+}
+
+static void cd_log_result(const char *event, int r) {
+    char d[96]; d[0] = 0;
+    cd_add(d, sizeof(d), "CHANNEL", cd_channel);
+    cd_add(d, sizeof(d), "RESULT", r);
+    append_char(d, sizeof(d), ' ');
+    append_str(d, sizeof(d), cd_errname(r));
+    cd_log(1, event, d);
+}
+
+static void custom_bt_log_init(void) {
+    custom_bt_log("\n=== CLIOPLAY CUSTOM RFCOMM LOG START ===\n");
+    cd_log(1, "CONFIG", "TRANSPORT=BR_EDR_RFCOMM UUID=6f1d2c8a-4b3e-4a57-9c2d-c110da7a0001 LOG=./clio843/cbt.log");
+}
+
+/* Listener setup failures are retried; log each distinct failure once. */
+static void cd_setup_error(int stage, const char *event, int r) {
+    if (stage == cd_last_stage && r == cd_last_error) return;
+    cd_last_stage = stage; cd_last_error = r;
+    cd_log_result(event, r);
+}
+
+static int cd_open_listener(void) {
+    for (int ch = CD_CHANNEL_FIRST; ch <= CD_CHANNEL_LAST; ch++) {
+        unsigned long s[3] = {AF_BLUETOOTH, SOCK_STREAM, CD_BTPROTO_RFCOMM};
+        int fd = (int)s_socketcall(SC_SOCKET, s);
+        cd_channel = (u8)ch;
+        if (fd < 0) { cd_setup_error(1, "SOCKET FAIL", fd); return -1; }
+
+        int lm = L2CAP_LM_AUTH | L2CAP_LM_ENCRYPT; /* same bit values for RFCOMM_LM */
+        unsigned long o[5] = {(unsigned long)fd, CD_SOL_RFCOMM, CD_RFCOMM_LM,
+                              (unsigned long)&lm, sizeof(lm)};
+        int r = (int)s_socketcall(SC_SETSOCKOPT, o);
+        if (r < 0) { cd_setup_error(2, "SECURITY OPTION FAIL", r); s_close(fd); return -1; }
+
+        struct cd_sockaddr_rc a;
+        memzero(&a, sizeof(a));
+        a.family = AF_BLUETOOTH;
+        a.channel = (u8)ch;
+        unsigned long v[3] = {(unsigned long)fd, (unsigned long)&a, sizeof(a)};
+        r = (int)s_socketcall(SC_BIND, v);
+        if (r >= 0) r = bt_listen(fd);
+        if (r >= 0) {
+            s_fcntl(fd, F_SETFL, O_NONBLOCK_);
+            return fd;
+        }
+        cd_setup_error(3, "BIND/LISTEN FAIL", r);
+        s_close(fd);
+    }
+    return -1;
+}
+
+static int local_sdp_register(const u8 *record, u32 size, int *slot);
+
+static int cd_sdp_register(void) {
+    static u8 rec[] = {
+        0x35, 0x47,
+        0x09,0x00,0x00, 0x0a,0xff,0xff,0xff,0xff,
+        /* ServiceClassIDList: our UUID, then Serial Port */
+        0x09,0x00,0x01, 0x35,0x14, 0x1c,
+            0x6f,0x1d,0x2c,0x8a,0x4b,0x3e,0x4a,0x57,
+            0x9c,0x2d,0xc1,0x10,0xda,0x7a,0x00,0x01,
+            0x19,0x11,0x01,
+        /* L2CAP, RFCOMM channel (patched below) */
+        0x09,0x00,0x04, 0x35,0x0c, 0x35,0x03,0x19,0x01,0x00,
+            0x35,0x05,0x19,0x00,0x03,0x08,0x00,
+        0x09,0x00,0x05, 0x35,0x03,0x19,0x10,0x02,
+        0x09,0x01,0x00, 0x25,0x08,'C','l','i','o','D','a','t','a'
+    };
+    /* channel byte sits just before the last 21 bytes (browse group + name) */
+    rec[sizeof(rec) - 22u] = cd_channel;
+    return local_sdp_register(rec, sizeof(rec), &cd_sdpfd);
+}
+
+static void cd_close_data(const char *reason, int r) {
+    if (cd_datafd < 0) return;
+    char d[240]; d[0] = 0;
+    append_str(d, sizeof(d), reason);
+    cd_add(d, sizeof(d), "RESULT", r);
+    append_char(d, sizeof(d), ' ');
+    append_str(d, sizeof(d), cd_errname(r));
+    cd_add(d, sizeof(d), "DURATION_MS", (s32)(alert_now_ms() - cd_connected_at));
+    cd_add(d, sizeof(d), "RX_BYTES", (s32)cd_rx_bytes);
+    cd_add(d, sizeof(d), "RX_LINES", (s32)cd_rx_lines);
+    cd_add(d, sizeof(d), "TX_BYTES", (s32)cd_tx_bytes);
+    cd_add(d, sizeof(d), "UNFINISHED_BYTES", (s32)cd_line_len);
+    s_close(cd_datafd);
+    cd_datafd = -1;
+    cd_line_len = 0; cd_line_overflow = 0;
+    cd_log(1, "DISCONNECTED", d);
+}
+
+/* quiet=1 keeps routine PONG/RAM traffic out of the log. */
+static void cd_send(const char *line, int quiet) {
+    if (cd_datafd < 0) return;
+    u32 n = slen(line);
+    long w = s_write(cd_datafd, line, n);
+    if (w != (long)n) { /* never block the audio loop; drop the link instead */
+        cd_close_data("WRITE FAILED OR SHORT", (int)w);
+        return;
+    }
+    cd_tx_bytes += n;
+    if (quiet) return;
+    char d[640]; d[0] = 0;
+    append_str(d, sizeof(d), line);
+    u32 end = slen(d);
+    if (end && d[end - 1u] == '\n') d[end - 1u] = 0;
+    cd_log(0, "TX", d);
+}
+
+/* Value in kB of a /proc/meminfo line that starts with key, or -1. */
+static s32 cd_meminfo_value(const char *m, const char *key) {
+    for (const char *p = m; *p;) {
+        if (starts0(p, key)) {
+            p += slen(key);
+            while (*p == ' ' || *p == '\t') p++;
+            u32 v = 0;
+            if (!parse_uint0(p, &v)) return -1;
+            return (s32)v;
+        }
+        while (*p && *p != '\n') p++;
+        if (*p) p++;
+    }
+    return -1;
+}
+
+/* Sample RAM, write it to cbt.log and, after the handshake, send it. */
+static void cd_report_ram(void) {
+    static char m[1536];
+    long fd = s_open("/proc/meminfo", O_RDONLY_, 0);
+    if (fd < 0) { cd_log_result("RAM OPEN FAIL", (int)fd); return; }
+    long n = s_read((int)fd, m, sizeof(m) - 1u);
+    s_close((int)fd);
+    if (n <= 0) { cd_log_result("RAM READ FAIL", (int)n); return; }
+    m[n] = 0;
+    s32 total = cd_meminfo_value(m, "MemTotal:"), fre = cd_meminfo_value(m, "MemFree:");
+    s32 buf = cd_meminfo_value(m, "Buffers:"), cached = cd_meminfo_value(m, "Cached:");
+    if (total < 0 || fre < 0 || buf < 0 || cached < 0) {
+        cd_log(0, "RAM PARSE FAIL", "");
+        return;
+    }
+    char d[160]; d[0] = 0;
+    cd_add(d, sizeof(d), "total", total);
+    cd_add(d, sizeof(d), "free", fre);
+    cd_add(d, sizeof(d), "buffers", buf);
+    cd_add(d, sizeof(d), "cached", cached);
+    cd_add(d, sizeof(d), "used", total - fre - buf - cached);
+    cd_log(0, "RAM_KB", d);
+    if (cd_datafd >= 0 && cd_hello) {
+        char line[192]; line[0] = 0;
+        append_str(line, sizeof(line), "RAM ");
+        append_str(line, sizeof(line), d);
+        append_char(line, sizeof(line), '\n');
+        cd_send(line, 1);
+    }
+}
+
+static void cd_handle_line(void) {
+    cd_line[cd_line_len] = 0;
+    if (cd_line_len && cd_line[cd_line_len - 1u] == '\r') cd_line[--cd_line_len] = 0;
+    cd_rx_lines++;
+
+    if (streq(cd_line, "PING")) { cd_send("PONG\n", 1); return; }
+    if (streq(cd_line, "HELLO ClioData 1")) {
+        cd_hello = 1;
+        cd_log(1, "HANDSHAKE OK", "PROTOCOL=1");
+        cd_send("HELLO ClioPlay 1\n", 0);
+        cd_report_ram();
+        return;
+    }
+    if (!cd_hello) { cd_log(0, "RX IGNORED BEFORE HANDSHAKE", ""); return; }
+
+    char safe[CD_LINE_MAX], d[640];
+    for (u32 i = 0; i <= cd_line_len; i++) {
+        u8 c = (u8)cd_line[i];
+        safe[i] = (c && (c < 32u || c == 127u)) ? '.' : (char)c;
+    }
+    d[0] = 0;
+    cd_add(d, sizeof(d), "BYTES", (s32)cd_line_len);
+    append_str(d, sizeof(d), " TEXT=");
+    append_str(d, sizeof(d), safe);
+    cd_log(0, "RX", d);
+
+    char reply[32]; reply[0] = 0;
+    append_str(reply, sizeof(reply), "ACK ");
+    append_uint(reply, sizeof(reply), cd_line_len);
+    append_char(reply, sizeof(reply), '\n');
+    cd_send(reply, 0);
+}
+
+static void cd_read(void) {
+    u8 buf[256];
+    long n = s_read(cd_datafd, buf, sizeof(buf));
+    if (n == -11 || n == -4) return;
+    if (n <= 0) { cd_close_data("READ ENDED", (int)n); return; }
+    cd_rx_bytes += (u32)n;
+
+    for (long i = 0; i < n && cd_datafd >= 0; i++) {
+        if (buf[i] == '\n') {
+            if (cd_line_overflow) cd_log(0, "RX LINE DROPPED", "REASON=LONGER_THAN_511_BYTES");
+            else cd_handle_line();
+            cd_line_len = 0; cd_line_overflow = 0;
+        } else if (cd_line_len + 1u < CD_LINE_MAX) {
+            cd_line[cd_line_len++] = (char)buf[i];
+        } else {
+            cd_line_overflow = 1;
+        }
+    }
+}
+
+static void cd_accept(void) {
+    struct cd_sockaddr_rc a;
+    u32 alen = sizeof(a);
+    memzero(&a, sizeof(a));
+    unsigned long v[3] = {(unsigned long)cd_listenfd, (unsigned long)&a, (unsigned long)&alen};
+    int c = (int)s_socketcall(SC_ACCEPT, v);
+    if (c < 0) {
+        if (c != -11) cd_log_result("ACCEPT FAIL", c);
+        return;
+    }
+    char who[18];
+    addr_text(a.bdaddr, who);
+    if (!((live_peer_valid && addr_eq(a.bdaddr, live_peer)) ||
+          (saved_peer_valid && addr_eq(a.bdaddr, saved_peer)))) {
+        cd_log(1, "REJECTED NOT LIVE OR SAVED PEER", who);
+        s_close(c);
+        return;
+    }
+    cd_close_data("REPLACED BY NEW CONNECTION", 0);
+    s_fcntl(c, F_SETFL, O_NONBLOCK_);
+    cd_datafd = c;
+    cd_hello = 0;
+    cd_connected_at = alert_now_ms();
+    cd_rx_bytes = cd_tx_bytes = cd_rx_lines = 0;
+    cd_line_len = 0; cd_line_overflow = 0;
+    cd_sessions++;
+    cd_log(1, "CONNECTED", who);
+}
+
+static void custom_listener_service(void) {
+    u32 now = alert_now_ms();
+    if (cd_listenfd < 0 && (s32)(now - cd_retry_at) >= 0) {
+        cd_listenfd = cd_open_listener();
+        if (cd_listenfd < 0) cd_retry_at = now + 5000u;
+        else {
+            cd_last_stage = cd_last_error = 0;
+            cd_log_result("LISTENER READY", 0);
+            if (cd_sdpfd >= 0) { s_close(cd_sdpfd); cd_sdpfd = -1; } /* channel may differ */
+        }
+    }
+    if (cd_listenfd >= 0 && cd_sdpfd < 0 && (s32)(now - cd_sdp_retry_at) >= 0) {
+        if (cd_sdp_register()) {
+            cd_sdp_failed = 0;
+            cd_log(1, "SDP REGISTERED", "NAME=ClioData");
+        } else {
+            cd_sdp_retry_at = now + 5000u;
+            if (!cd_sdp_failed) cd_log(1, "SDP REGISTER FAIL", "RETRY_EVERY_MS=5000");
+            cd_sdp_failed = 1;
+        }
+    }
+    if ((s32)(now - cd_ram_at) >= 0) {
+        cd_ram_at = now + 10000u;
+        cd_report_ram();
+    }
+    if ((s32)(now - cd_heartbeat_at) >= 0) {
+        cd_heartbeat_at = now + CD_HEARTBEAT_MS;
+        char d[128]; d[0] = 0;
+        cd_add(d, sizeof(d), "LISTENING", cd_listenfd >= 0);
+        cd_add(d, sizeof(d), "SDP", cd_sdpfd >= 0);
+        cd_add(d, sizeof(d), "CONNECTED", cd_datafd >= 0);
+        cd_add(d, sizeof(d), "SESSIONS", (s32)cd_sessions);
+        cd_log(0, "STATUS", d);
+    }
+}
+
+static void cd_shutdown(void) {
+    cd_close_data("SHUTDOWN", 0);
+    if (cd_sdpfd >= 0) { s_close(cd_sdpfd); cd_sdpfd = -1; }
+    if (cd_listenfd >= 0) { s_close(cd_listenfd); cd_listenfd = -1; }
+    cd_log(1, "SHUTDOWN", "");
+}
+// --------
 static int cfg_ok=0,av_opened=0,av_started=0,manual_block=0;
 static int sbc_resume_reset=1,media_audio_idle=0;
 static int avrcp_delay_ticks=-1,reconnect_profile_ticks=-1;
@@ -1216,10 +1714,12 @@ static void audio_shutdown_cleanup(void){
  voice_stop();messages_stop();
  pb_clear();hf_close();s_unlink(CALL_STATUS);s_unlink(CALL_REQUEST);
  session_close(1);
+ cd_shutdown();
  if(avr_sdpfd>=0){s_close(avr_sdpfd);avr_sdpfd=-1;}
  if(ctrllistenfd>=0){s_close(ctrllistenfd);ctrllistenfd=-1;}
  if(listenfd>=0){s_close(listenfd);listenfd=-1;}
  if(hcifd>=0){s_close(hcifd);hcifd=-1;}
+ custom_bt_log_close();
 }
 
 /* clio040 command file is a single latest-command record; sequence prevents repeats. */
@@ -1269,6 +1769,8 @@ static void audio_profile_service(u32 now){
  packets=media_packets;frames=media_frames;maintenance=audio_maintenance_runs;underruns=snd_underruns;drops=snd_pcm_drops;audio_packet_max_ms=0;
 }
 static void serve(void){
+ /* Create/open the dedicated log before any Bluetooth initialization. */
+ custom_bt_log_init();
  int ready=s_open("/tmp/clupd.audio",O_WRONLY_|O_CREAT_|O_TRUNC_,0600);
  if(ready>=0){s_write(ready,"A",1);s_close(ready);}
  long prio=s_audio_priority();bt_log_append("CLIOPLAY " CLIOPLAY_VERSION " BLUETOOTH AUDIO START\n");peer_load();local_bdaddr_load();meta_write();status_set("BT WAIT PHONE");hcifd=hci_raw_open();if(hcifd<0)hci_log("HCI MONITOR OPEN FAIL",0,-1);if(saved_peer_valid)bond_restore_hcid(saved_peer);device_list_write();hci_log("AVRCP SDP / MULTI-DEVICE BONDS / BUFFERED AUDIO / EARLY PHONE RECONNECT",0,-1);hci_log(prio<0?"AUDIO PRIORITY -4 REQUEST DENIED, UNCHANGED":"AUDIO PRIORITY -4 SET",0,-1);u32 tick=0;struct AudioPeriodic maintenance={0},status_poll={0},metadata_poll={0};for(;;){
@@ -1276,12 +1778,20 @@ static void serve(void){
     update_service(now,steps);
     if(!updating)nav_ack_service(now);
     if(steps){
-    if(shutdown_requested()){bt_log_append("BT SHUTDOWN REQUESTED\n");audio_shutdown_cleanup();return;}
+    // Aqusorias
+    if(shutdown_requested()){
+      bt_log_append("BT SHUTDOWN REQUESTED\n");
+      audio_shutdown_cleanup();
+      return;
+    }
+    // ---------
     tick+=steps;audio_maintenance_runs++;
     /* Service due voice frames between maintenance stages. Avoid
      * periodic music diagnostics and metadata queries during SCO. */
     if(voice_fd>=0)voice_deadline(alert_now_ms(),0);
     else audio_profile_service(now);
+    /* Keep the custom data listener independent of AVDTP/AVRCP startup. */
+    custom_listener_service();
     if(listenfd<0){listenfd=make_listener_psm(PSM_AVDTP);if(listenfd<0){status_set("BT L2CAP ERR");s_nanosleep(1,0);continue;}}
     if(ctrllistenfd<0){ctrllistenfd=make_listener_psm(PSM_AVRCP);if(ctrllistenfd>=0){hci_log("AVRCP LISTEN PSM17 READY",0,-1);avrcp_listen_warned=0;}else if(!avrcp_listen_warned){hci_log("AVRCP LISTEN PSM17 FAIL",0,-1);avrcp_listen_warned=1;}}
     if(ctrllistenfd>=0&&avr_sdpfd<0&&tick>=avrcp_sdp_retry_at){if(!avrcp_sdp_register())avrcp_sdp_retry_at=tick+50;}
@@ -1322,7 +1832,12 @@ static void serve(void){
     if(meta_dirty)meta_write();
     device_list_service();
     }
-    struct pollfd0 pf[8];int np=0,ih=-1,il=-1,ir=-1,is=-1,im=-1,ic=-1,idl=-1,idv=-1;
+    // Aqusorias
+    struct pollfd0 pf[12];int np=0, ih=-1, il=-1, ir=-1, is=-1, im=-1, ic=-1, idl=-1, idv=-1;
+    int icl=-1, icd=-1;
+    if(cd_listenfd>=0){icl=np;pf[np++]=(struct pollfd0){cd_listenfd,POLLIN,0};}
+    if(cd_datafd>=0){icd=np;pf[np++]=(struct pollfd0){cd_datafd,POLLIN,0};}
+    // ---------
     if(voice_listener>=0){idl=np;pf[np++]=(struct pollfd0){voice_listener,POLLIN,0};}
     if(voice_fd>=0){idv=np;pf[np++]=(struct pollfd0){voice_fd,POLLIN,0};}
     if(hcifd>=0){ih=np;pf[np].fd=hcifd;pf[np].events=POLLIN;pf[np].revents=0;np++;}
@@ -1336,7 +1851,21 @@ static void serve(void){
     if(nav_ack_pending&&poll_wait>20)poll_wait=20;
     if(idv>=0)poll_wait=voice_deadline(alert_now_ms(),poll_wait);
     long pr=s_poll(pf,(u32)np,poll_wait);
-    if(pr<0){hci_log("POLL ERROR",0,(int)(-pr));s_nanosleep(0,50000000);continue;}if(pr==0)continue;
+    if(pr<0){hci_log("POLL ERROR",0,(int)(-pr));s_nanosleep(0,50000000);continue;}
+    if(pr==0)continue;
+    /* Data first: an accept below may replace cd_datafd. */
+    if(icd>=0&&cd_datafd>=0){
+        if(pf[icd].revents&POLLIN)cd_read();
+        if(cd_datafd>=0&&(pf[icd].revents&(POLLERR|POLLHUP|POLLNVAL)))cd_close_data("POLL HANGUP OR ERROR",0);
+    }
+    if(icl>=0&&cd_listenfd>=0){
+        if(pf[icl].revents&POLLIN)cd_accept();
+        if(pf[icl].revents&(POLLERR|POLLHUP|POLLNVAL)){
+            cd_log_result("LISTENER POLL ERROR",pf[icl].revents);
+            s_close(cd_listenfd);cd_listenfd=-1;cd_retry_at=alert_now_ms()+5000u;
+        }
+    }
+    // ---------
     if(ih>=0&&(pf[ih].revents&POLLIN))hci_event_service();
     if(idl>=0&&voice_listener>=0){if(pf[idl].revents&POLLIN)voice_accept(alert_now_ms());if(voice_listener>=0&&(pf[idl].revents&(POLLERR|POLLHUP|POLLNVAL))){s_close(voice_listener);voice_listener=-1;}}
     if(idv>=0&&voice_fd>=0){if(pf[idv].revents&POLLIN)voice_read();if(voice_fd>=0&&(pf[idv].revents&(POLLHUP|POLLERR|POLLNVAL)))voice_stop();}

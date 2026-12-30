@@ -35,4 +35,5 @@ def main():
  for key,values in data['strings'].items():h+=' {'+','.join(map(literal,[key,*values]))+'},\n'
  h+=' };if(!s||pref.language<1||pref.language>=UI_LANGUAGE_COUNT)return s;for(unsigned i=0;i<sizeof(rows)/sizeof(rows[0]);i++)if(streq(s,rows[i][0]))return rows[i][pref.language];return s;}\n'
  (ROOT/'clio843/src/ui_translations.h').write_text(h)
+import studio_hook; studio_hook.apply(globals())  # added by ClioPlay studio
 if __name__=='__main__':main()

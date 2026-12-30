@@ -143,6 +143,7 @@ static int frame_fb_check(void){
  return 1;
 }
 static int frame_fb_present(int full,const u8*rows,int camera){
+ studio_draw(2,256);
  /* Keep the model running but leave scanout alone while OEM video is active. */
  if(vehicle_can.screen_valid&&vehicle_can.screen_state){frame_fb_ready=0;return 0;}
  int level=display_contrast_level();

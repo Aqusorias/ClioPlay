@@ -73,6 +73,7 @@
 **/*.dSYM/
 **/.env
 **/.env.*
+.vscode
 # Local hardware-test reports/captures; retain the trial instructions.
 /src/docs/next-release/*
 !/src/docs/next-release/hardware-trial.md

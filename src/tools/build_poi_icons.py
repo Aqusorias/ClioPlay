@@ -56,5 +56,6 @@ def main():
     (ROOT/'clio843/src/poi_icons.h').write_text('\n'.join(rows)+'\n')
 
 
+import studio_hook; studio_hook.apply(globals())  # added by ClioPlay studio
 if __name__ == '__main__':
     main()

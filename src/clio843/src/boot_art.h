@@ -1,6 +1,7 @@
 #ifndef CLIO_BOOT_ART_H
 #define CLIO_BOOT_ART_H
 #include "splash_icon.h"
+#include "studio_stickers.h"
 static u16 spl_accent,spl_base,spl_ink;
 static void spl_tile(int ix,int iy,u16 colour,int branded,int night){
  /* Use one exact RGB565 fill for the entire tile. Ordered shading here
@@ -187,7 +188,7 @@ static void spl_round_scale(int id,int night){
 }
 static void spl_lockup(int id,int night,int cabin){
  /* Align the visible wordmark, excluding the font's side bearings. */
- const char*title="ClioPlay",*p=title;int pen=0,left_ink=W,right_ink=0,top_ink=H,bottom_ink=0;
+ const char*title="AQU CAR",*p=title;int pen=0,left_ink=W,right_ink=0,top_ink=H,bottom_ink=0;
  while(*p){const struct CpGlyph*g=&cp_glyphs[SPL_WORD_FACE*98+cp_slot(cp_code(&p))];
   if(g->w&&g->h){if(pen+g->left<left_ink)left_ink=pen+g->left;if(pen+g->left+g->w>right_ink)right_ink=pen+g->left+g->w;if(g->top<top_ink)top_ink=g->top;if(g->top+g->h>bottom_ink)bottom_ink=g->top+g->h;}pen+=g->advance;}
  int group_y=(H-(SPL_ICON_SIZE+SPL_LOCKUP_GAP+bottom_ink-top_ink))/2;
@@ -258,7 +259,7 @@ static int spl_progress(u32 ms){
  unsigned q=ms*256u/SPL_SWEEP_MS;
  return (q*q*(768u-2*q)+32768u)>>16;
 }
-static void spl_indicator(int id,int night,int q){
+static void spl_indicator_art(int id,int night,int q){
  if(id>=AP_CUSTOM)return;
  u16 colour=spl_signal(id);
  if(id==AP_MEGANE){
@@ -286,6 +287,10 @@ static void spl_indicator(int id,int night,int q){
   spl_taper_a(240,136,angle,84,116,5900,1500,needle,5);
   spl_taper(240,136,angle,84,116,3700,750,needle);
  }
+}
+static void spl_indicator(int id,int night,int q){
+ spl_indicator_art(id,night,q);
+ studio_draw(1,q);
 }
 static void spl_background(int night){
  int id=ap_mode_id(&appearance,night),cabin=id<AP_CUSTOM;

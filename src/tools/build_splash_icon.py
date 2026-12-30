@@ -36,4 +36,5 @@ def main():
   text+=''.join(' '+','.join(map(str,values[y*SIZE:(y+1)*SIZE]))+',\n' for y in range(SIZE))+'};\n'
  path=ROOT/'clio843/src/splash_icon.h'
  if not path.exists() or path.read_text()!=text:path.write_text(text)
+import studio_hook; studio_hook.apply(globals())  # added by ClioPlay studio
 if __name__=='__main__':main()
